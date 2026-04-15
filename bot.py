@@ -13,7 +13,9 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import threading
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 
@@ -30,6 +32,40 @@ logging.basicConfig(
     level=logging.INFO,
 )
 log = logging.getLogger("voiceboost_bot")
+
+
+def maybe_start_render_port_listener() -> None:
+    """
+    Render Web Service требует слушать порт из переменной PORT.
+    Для polling-бота порт не нужен, поэтому поднимаем лёгкий HTTP 200.
+    """
+    port_raw = (os.getenv("PORT") or "").strip()
+    if not port_raw:
+        return
+
+    try:
+        port = int(port_raw)
+    except ValueError:
+        log.warning("Некорректный PORT=%r, пропускаю HTTP listener", port_raw)
+        return
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            # не шумим в логах на healthcheck
+            return
+
+    def _serve() -> None:
+        httpd = ThreadingHTTPServer(("0.0.0.0", port), _Handler)
+        log.info("HTTP listener запущен на порту %s (Render healthcheck)", port)
+        httpd.serve_forever()
+
+    threading.Thread(target=_serve, name="render-http", daemon=True).start()
 
 
 def verify_telegram_connectivity(token: str, proxy: str | None) -> None:
@@ -115,6 +151,8 @@ def main() -> None:
     token = os.getenv("BOT_TOKEN", "").strip()
     if not token:
         raise SystemExit("Укажите BOT_TOKEN в файле .env (см. .env.example).")
+
+    maybe_start_render_port_listener()
 
     proxy = (os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY") or os.getenv("ALL_PROXY") or "").strip() or None
 
