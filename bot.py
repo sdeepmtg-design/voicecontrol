@@ -18,6 +18,7 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
+import asyncio
 
 from audio_process import analyze_voice, ffmpeg_path, process_voice_file
 from dotenv import load_dotenv
@@ -52,6 +53,9 @@ GOALS: dict[GoalId, dict[str, str]] = {
 
 # Храним выбор цели в памяти процесса (на Render переживёт до рестарта).
 USER_GOAL: dict[int, GoalId] = {}
+
+TTS_ENABLED = (os.getenv("TTS_ENABLED") or "1").strip().lower() not in ("0", "false", "no", "off")
+TTS_VOICE = (os.getenv("TTS_VOICE") or "ru-RU-DmitryNeural").strip()
 
 
 def goal_keyboard(selected: GoalId | None) -> InlineKeyboardMarkup:
@@ -225,6 +229,24 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             goal = USER_GOAL.get(uid, "confidence")
             tips = build_voice_tips(m, goal)
             await update.message.reply_text(tips)
+
+            if TTS_ENABLED:
+                try:
+                    tts_text = build_voice_exercise_script(goal)
+                    with tempfile.TemporaryDirectory() as ttmp:
+                        mp3_path = Path(ttmp) / "tts.mp3"
+                        ogg_path = Path(ttmp) / "tts.ogg"
+                        await synthesize_tts_mp3(tts_text, mp3_path)
+                        mp3_to_telegram_voice(mp3_path, ogg_path)
+                        with ogg_path.open("rb") as f:
+                            await update.message.reply_voice(
+                                voice=f,
+                                read_timeout=120,
+                                write_timeout=120,
+                                connect_timeout=60,
+                            )
+                except Exception:
+                    log.exception("TTS failed; continuing with text only")
     except Exception as e:  # noqa: BLE001 — показываем пользователю кратко
         log.exception("voice processing failed")
         await update.message.reply_text(f"Не получилось обработать: {e}")
@@ -267,6 +289,92 @@ def main() -> None:
 
 def _fmt_hz(x: float | None) -> str:
     return "н/д" if x is None else f"{x:.0f} Гц"
+
+
+async def synthesize_tts_mp3(text: str, out_mp3: Path) -> None:
+    """
+    Синтез речи без ключей через Edge TTS.
+    Работает при наличии исходящего доступа в интернет.
+    """
+    try:
+        import edge_tts  # type: ignore
+    except Exception as e:
+        raise RuntimeError("edge-tts не установлен") from e
+
+    communicate = edge_tts.Communicate(text=text, voice=TTS_VOICE)
+    await communicate.save(str(out_mp3))
+
+
+def mp3_to_telegram_voice(mp3_path: Path, ogg_path: Path) -> None:
+    """Конвертирует mp3 в ogg/opus, чтобы Telegram принял как voice."""
+    ff = ffmpeg_path()
+    if not ff:
+        raise RuntimeError("FFmpeg не найден в PATH.")
+    import subprocess
+
+    cmd = [
+        ff,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(mp3_path),
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "48k",
+        "-vbr",
+        "on",
+        str(ogg_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip() or "неизвестная ошибка FFmpeg"
+        raise RuntimeError(f"FFmpeg завершился с ошибкой при конвертации TTS: {err}")
+
+
+def build_voice_exercise_script(goal: GoalId) -> str:
+    """Короткий голосовой сценарий (пример выполнения упражнений)."""
+    title = GOALS.get(goal, GOALS["confidence"])["title"]
+    if goal in ("lower", "confidence"):
+        return (
+            f"Пример тренировки. Цель: {title}. "
+            "Первое. Опора дыхания. Вдох носом. На выдохе ровное с-с-с-с в течение двадцати секунд. "
+            "Повторите пять раз. "
+            "Второе. Грудной резонанс. Скажите м-м-м на комфортной низкой ноте, мягко, без давления. "
+            "Держите пять секунд. Повторите восемь раз. "
+            "Третье. Подача. Сделайте короткую паузу и скажите фразу на ровном выдохе: "
+            "«Я говорю спокойно и уверенно». Повторите десять раз."
+        )
+    if goal == "harder":
+        return (
+            f"Пример тренировки. Цель: {title}. "
+            "Первое. Опора дыхания. Вдох носом. Ровное с-с-с-с двадцать секунд, пять повторов. "
+            "Второе. Акценты. Произнесите фразу, выделяя ключевое слово: "
+            "«Сделаем ЭТО сегодня». Затем: «Сделаем это СЕГОДНЯ». Десять повторов. "
+            "Третье. Пауза и удар. Пауза три десятых секунды. Ключевое слово. Продолжение. "
+            "Десять фраз."
+        )
+    if goal == "clear":
+        return (
+            f"Пример тренировки. Цель: {title}. "
+            "Первое. Опора дыхания. Ровное с-с-с-с пятнадцать–двадцать секунд, пять раз. "
+            "Второе. Артикуляция. Па-та-ка. Медленно и чётко. Двадцать секунд. Шесть подходов. "
+            "Третье. Скороговорка. Сначала медленно, потом быстрее, сохраняя чёткость."
+        )
+    if goal == "louder":
+        return (
+            f"Пример тренировки. Цель: {title}. "
+            "Первое. Опора дыхания. Ровное с-с-с-с двадцать секунд, пять повторов. "
+            "Второе. Громко без крика. Читайте одну фразу чуть громче обычного, "
+            "но без напряжения шеи. Десять повторов. "
+            "Третье. Контроль динамики. Одна и та же фраза: тихо, нормально, громче. Три круга."
+        )
+    return (
+        f"Пример тренировки. Цель: {title}. "
+        "Сделайте опору дыхания, затем грудной резонанс, затем потренируйте паузы перед ключевыми словами."
+    )
 
 
 def build_voice_tips(m: dict, goal: GoalId) -> str:
