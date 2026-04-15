@@ -2,7 +2,7 @@ FROM python:3.12-slim
 
 # FFmpeg нужен для обработки голосовых сообщений
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ffmpeg \
+  && apt-get install -y --no-install-recommends ffmpeg libsndfile1 \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

@@ -19,10 +19,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 
-from audio_process import ffmpeg_path, process_voice_file
+from audio_process import analyze_voice, ffmpeg_path, process_voice_file
 from dotenv import load_dotenv
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 from telegram.request import HTTPXRequest
 
 load_dotenv()
@@ -32,6 +39,51 @@ logging.basicConfig(
     level=logging.INFO,
 )
 log = logging.getLogger("voiceboost_bot")
+
+GoalId = str
+
+GOALS: dict[GoalId, dict[str, str]] = {
+    "confidence": {"title": "Увереннее", "hint": "опора + паузы + чёткая подача"},
+    "lower": {"title": "Ниже/глубже", "hint": "грудной резонанс + расслабление гортани"},
+    "harder": {"title": "Жёстче/твёрже", "hint": "акценты + стабильный выдох"},
+    "clear": {"title": "Чётче/дикция", "hint": "артикуляция + темп"},
+    "louder": {"title": "Громче", "hint": "опора + контроль динамики"},
+}
+
+# Храним выбор цели в памяти процесса (на Render переживёт до рестарта).
+USER_GOAL: dict[int, GoalId] = {}
+
+
+def goal_keyboard(selected: GoalId | None) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton(
+                ("✅ " if selected == "confidence" else "") + "Увереннее",
+                callback_data="goal:confidence",
+            ),
+            InlineKeyboardButton(
+                ("✅ " if selected == "lower" else "") + "Ниже",
+                callback_data="goal:lower",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                ("✅ " if selected == "harder" else "") + "Жёстче",
+                callback_data="goal:harder",
+            ),
+            InlineKeyboardButton(
+                ("✅ " if selected == "clear" else "") + "Дикция",
+                callback_data="goal:clear",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                ("✅ " if selected == "louder" else "") + "Громче",
+                callback_data="goal:louder",
+            ),
+        ],
+    ]
+    return InlineKeyboardMarkup(rows)
 
 
 def maybe_start_render_port_listener() -> None:
@@ -101,24 +153,58 @@ async def on_app_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> No
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
+    uid = update.effective_user.id if update.effective_user else 0
+    selected = USER_GOAL.get(uid)
+    selected_title = GOALS.get(selected, {}).get("title") if selected else None
     await update.message.reply_text(
-        "Пришлите голосовое сообщение — я верну версию с лёгкой обработкой "
-        "(ясность, компрессия, лимитер). Нужны FFmpeg и токен бота в .env."
+        "Пришлите голосовое сообщение — я сделаю акустический разбор и подскажу, "
+        "что тренировать, чтобы голос звучал лучше.\n\n"
+        f"Текущая цель: {selected_title or 'не выбрана'}\n"
+        "Выберите цель кнопками ниже (можно менять в любой момент).",
+        reply_markup=goal_keyboard(selected),
     )
+
+
+async def on_goal(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Обработчик нажатий на inline-кнопки выбора цели."""
+    if not update.callback_query:
+        return
+    q = update.callback_query
+    await q.answer()
+    data = (q.data or "").strip()
+    if not data.startswith("goal:"):
+        return
+    goal = data.split(":", 1)[1]
+    if goal not in GOALS:
+        await q.edit_message_text("Неизвестная цель. Нажмите /start и выберите снова.")
+        return
+
+    uid = update.effective_user.id if update.effective_user else 0
+    if uid:
+        USER_GOAL[uid] = goal
+
+    title = GOALS[goal]["title"]
+    hint = GOALS[goal]["hint"]
+    # Пытаемся обновить клавиатуру в том же сообщении
+    try:
+        await q.edit_message_text(
+            f"Цель выбрана: {title}\nПодсказка: {hint}\n\nПришлите голосовое для разбора.",
+            reply_markup=goal_keyboard(goal),
+        )
+    except Exception:
+        # fallback если edit не сработал (например, сообщение уже изменилось)
+        await q.message.reply_text(
+            f"Цель выбрана: {title}\nПодсказка: {hint}\n\nПришлите голосовое для разбора.",
+            reply_markup=goal_keyboard(goal),
+        )
 
 
 async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.voice:
         return
 
-    if not ffmpeg_path():
-        await update.message.reply_text(
-            "На сервере не найден FFmpeg. Установите его и добавьте в PATH."
-        )
-        return
-
     voice = update.message.voice
-    status = await update.message.reply_text("Обрабатываю…")
+    status = await update.message.reply_text("Анализирую голос…")
 
     try:
         tg_file = await context.bot.get_file(voice.file_id)
@@ -126,17 +212,19 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
         with tempfile.TemporaryDirectory() as tmp:
             in_path = Path(tmp) / f"in{suffix}"
-            out_path = Path(tmp) / "out.ogg"
             await tg_file.download_to_drive(custom_path=str(in_path))
-            process_voice_file(in_path, out_path)
-
-            with out_path.open("rb") as f:
-                await update.message.reply_voice(
-                    voice=f,
-                    read_timeout=120,
-                    write_timeout=120,
-                    connect_timeout=60,
+            if not ffmpeg_path():
+                await update.message.reply_text(
+                    "На сервере не найден FFmpeg — без него я не смогу декодировать voice для анализа."
                 )
+                return
+
+            m = analyze_voice(in_path)
+
+            uid = update.effective_user.id if update.effective_user else 0
+            goal = USER_GOAL.get(uid, "confidence")
+            tips = build_voice_tips(m, goal)
+            await update.message.reply_text(tips)
     except Exception as e:  # noqa: BLE001 — показываем пользователю кратко
         log.exception("voice processing failed")
         await update.message.reply_text(f"Не получилось обработать: {e}")
@@ -170,10 +258,95 @@ def main() -> None:
     app = Application.builder().token(token).request(request).build()
     app.add_error_handler(on_app_error)
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CallbackQueryHandler(on_goal, pattern=r"^goal:"))
     app.add_handler(MessageHandler(filters.VOICE, on_voice))
 
     log.info("Бот запущен, ожидаю обновления…")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+
+
+def _fmt_hz(x: float | None) -> str:
+    return "н/д" if x is None else f"{x:.0f} Гц"
+
+
+def build_voice_tips(m: dict, goal: GoalId) -> str:
+    """
+    Генерирует русскоязычный отчёт и упражнения.
+    Это MVP: без распознавания речи, только акустика + практики.
+    """
+    dur = m.get("duration_s", 0.0)
+    f0 = m.get("f0_hz_median")
+    f0_p10 = m.get("f0_hz_p10")
+    f0_p90 = m.get("f0_hz_p90")
+    f0_std = m.get("f0_hz_std")
+    rms_db = m.get("rms_db_mean")
+    dyn = m.get("dyn_range_db")
+    silence = m.get("silence_ratio")
+    pause_mean = m.get("pause_mean_s")
+
+    lines: list[str] = []
+    lines.append("Разбор голоса (быстрый акустический анализ):")
+    lines.append(f"- Длина: {dur:.1f} c")
+    lines.append(f"- Средняя высота тона (примерно): {_fmt_hz(f0)}")
+    if f0_p10 is not None and f0_p90 is not None:
+        lines.append(f"- Диапазон (10–90 перцентиль): {_fmt_hz(f0_p10)} – {_fmt_hz(f0_p90)}")
+    if f0_std is not None:
+        lines.append(f"- Стабильность высоты (std): {f0_std:.0f} Гц")
+    if isinstance(rms_db, (int, float)):
+        lines.append(f"- Средняя громкость (условно): {rms_db:.1f} dB")
+    if isinstance(dyn, (int, float)):
+        lines.append(f"- Динамический диапазон: {dyn:.1f} dB")
+    if isinstance(silence, (int, float)):
+        lines.append(f"- Доля пауз/тишины: {silence*100:.0f}%")
+    if isinstance(pause_mean, (int, float)) and pause_mean > 0:
+        lines.append(f"- Средняя пауза: {pause_mean:.2f} c")
+
+    lines.append("")
+    goal_title = GOALS.get(goal, GOALS["confidence"])["title"]
+    lines.append(f"Фокус (цель): {goal_title}")
+    lines.append("Что можно улучшить:")
+
+    # базовые эвристики по акустике
+    if f0 is not None and f0 > 190:
+        lines.append("- Голос звучит относительно высоко: для «увереннее/ниже» чаще всего помогает опора + грудной резонанс (без зажима).")
+    elif f0 is not None and f0 < 120:
+        lines.append("- Высота тона уже низкая: «твёрдость» чаще добавляют паузы, акценты и чёткая артикуляция.")
+    else:
+        lines.append("- База: опора + стабильный выдох + паузы (даёт ощущение уверенности).")
+
+    if isinstance(silence, (int, float)) and silence < 0.12:
+        lines.append("- Паузы короткие: добавьте микропаузу перед ключевыми словами — уверенность часто слышна в темпе.")
+    if isinstance(dyn, (int, float)) and dyn < 6.0:
+        lines.append("- Динамика ровная: потренируйте акценты (слегка сильнее ударные слова), но без крика.")
+
+    lines.append("")
+    lines.append("Упражнения (10 минут в день, 7–10 дней):")
+    lines.append("1) Опора дыхания (2 мин): вдох носом, на выдохе ровное «сссс» 15–25 сек, 4–6 повторов.")
+
+    if goal in ("lower", "confidence"):
+        lines.append("2) Грудной резонанс (2 мин): «ммм» на комфортной низкой ноте, вибрация в груди, 6–8 повторов по 5–7 сек.")
+        lines.append("3) «Низкая подача» (3 мин): 5 фраз на спокойном выдохе, не давите вниз, держите горло расслабленным.")
+        lines.append("4) Паузы (3 мин): пауза 0.3–0.6 сек перед ключевыми словами, затем фраза на ровном выдохе.")
+    elif goal == "harder":
+        lines.append("2) Акценты (2 мин): прочитайте 10 коротких фраз, делая 1–2 слова чуть сильнее (не повышая высоту).")
+        lines.append("3) «Команда» (3 мин): скажите 10 раз одну фразу (например: «Сделаем это сегодня»), каждый раз — чёткий старт на выдохе.")
+        lines.append("4) Пауза-удар (3 мин): пауза 0.3 сек → ключевое слово → продолжение, 10 повторов.")
+    elif goal == "clear":
+        lines.append("2) Артикуляция (2 мин): «па-та-ка» в темпе 60–80 bpm, 6 подходов по 20–30 сек.")
+        lines.append("3) Скороговорка (3 мин): медленно и чётко 3 раза, затем быстрее 3 раза (без повышения высоты).")
+        lines.append("4) Окончания (3 мин): 10 фраз, намеренно проговаривая окончания и согласные.")
+    elif goal == "louder":
+        lines.append("2) «Громко без крика» (2 мин): чтение на ровном выдохе, громкость +10–20%, без напряжения шеи.")
+        lines.append("3) Контроль динамики (3 мин): 5 фраз тихо → нормально → громче, 3 круга.")
+        lines.append("4) Паузы (3 мин): пауза помогает говорить громче без зажима — 10 фраз с микропаузой перед ключевым словом.")
+    else:
+        lines.append("2) Грудной резонанс (2 мин): «ммм» на комфортной ноте, 6–8 повторов по 5–7 сек.")
+        lines.append("3) Паузы (3 мин): микропаузы перед ключевыми словами, 10 фраз.")
+        lines.append("4) Артикуляция (3 мин): скороговорка медленно + чётко, затем чуть быстрее.")
+
+    lines.append("")
+    lines.append("Цель можно переключать кнопками в /start и присылать новое голосовое.")
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":
